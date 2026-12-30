@@ -16,7 +16,7 @@ It is not a real shell or compositor: it doesn't manage your system's windows or
 - Snap windows to halves, quarters or full size, with a live preview while dragging
 - Taskbar with running-app indicators and a clock
 - Start menu with search
-- Dark and light themes
+- Dark and light themes, six accent colours and four wallpapers, remembered between runs
 
 **Apps**
 
@@ -24,9 +24,9 @@ It is not a real shell or compositor: it doesn't manage your system's windows or
 | --- | --- |
 | Notepad | Opens, edits and saves text files, and asks before discarding unsaved changes |
 | Calculator | Works with the mouse or keyboard |
-| File Explorer | Browses your real files and opens text files in Notepad |
-| Task Manager | Shows live CPU and memory use, plus the processes using the most memory |
-| Settings | Switches between dark and light mode |
+| File Explorer | Browses your real files, with icons by file type, and opens text files in Notepad |
+| Task Manager | Graphs CPU and memory use over the last minute, and lists the processes using the most memory |
+| Settings | Changes the theme, accent colour and wallpaper |
 | About | Describes the project |
 
 Notepad reads and writes real files on your computer. It opens UTF-8 text files up to 2 MB.
@@ -55,7 +55,7 @@ cargo run --release
 
 ## How it works
 
-egui redraws the whole interface every frame, and Oxide Desktop builds its own window manager on top. It tracks each window's position, stacking order and snap state, and draws the title bars, buttons and app icons itself. There are no image assets.
+egui redraws the whole interface every frame, and Oxide Desktop builds its own window manager on top. It tracks each window's position, stacking order and snap state, and draws the title bars, icons, graphs and wallpapers itself. There are no image assets.
 
 The code is in [`src/main.rs`](src/main.rs). It uses [`eframe`](https://crates.io/crates/eframe) for the native window, [`sysinfo`](https://crates.io/crates/sysinfo) for system stats and [`chrono`](https://crates.io/crates/chrono) for the clock.
 
@@ -69,8 +69,5 @@ Besides unit tests, the suite runs the whole desktop without a display and sends
 
 ## Roadmap
 
-- [ ] File and folder icons in File Explorer
-- [ ] Wallpaper and accent colour settings
-- [ ] CPU and memory graphs in Task Manager
 - [ ] Window animations
 - [ ] Browser demo using WebAssembly

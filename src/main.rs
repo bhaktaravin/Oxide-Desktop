@@ -9,23 +9,35 @@
 //! - window snapping: drag to an edge or corner for halves, quarters or full size
 //! - apps: Notepad (open / save), Calculator (mouse or keyboard), File Explorer
 //!   (opens text files in Notepad), Task Manager, Settings, About
-//! - dark / light theme (Settings app)
+//! - dark / light theme, accent colours and wallpapers, remembered between runs
 
 use chrono::Local;
 use eframe::egui::{
     self, Align2, Color32, FontId, Frame, Id, Margin, Pos2, Rect, RichText, Rounding, ScrollArea,
     Sense, Stroke, TextEdit, UiBuilder, Vec2, Visuals,
 };
+use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use sysinfo::System;
 
-const ACCENT: Color32 = Color32::from_rgb(0, 120, 212);
+/// Blue used in the app icons, whatever accent colour is chosen.
+const ICON_BLUE: Color32 = Color32::from_rgb(0, 120, 212);
+/// Accent colours offered in Settings. The names are stored in saved settings.
+const ACCENTS: [(&str, Color32); 6] = [
+    ("Blue", ICON_BLUE),
+    ("Violet", Color32::from_rgb(124, 92, 220)),
+    ("Pink", Color32::from_rgb(208, 62, 130)),
+    ("Rust", Color32::from_rgb(200, 84, 40)),
+    ("Green", Color32::from_rgb(30, 142, 82)),
+    ("Teal", Color32::from_rgb(0, 138, 150)),
+];
+/// Seconds of history shown in the Task Manager graphs.
+const HISTORY: usize = 60;
 const TASKBAR_H: f32 = 52.0;
 const SLOT: f32 = 40.0;
 const GAP: f32 = 6.0;
-const BANDS: usize = 64;
 const HEADER_H: f32 = 32.0;
 const CAPTION_W: f32 = 46.0;
 const MIN_WIN: Vec2 = Vec2 { x: 260.0, y: 200.0 };
@@ -92,10 +104,10 @@ fn draw_icon(p: &egui::Painter, r: Rect, kind: AppKind) {
     let round = r.width() * 0.22;
     match kind {
         AppKind::Notepad => {
-            p.rect_filled(r, round, ACCENT);
+            p.rect_filled(r, round, ICON_BLUE);
             p.rect_filled(at(0.25, 0.18, 0.5, 0.64), 2.0, white);
             for i in 0..3 {
-                p.rect_filled(at(0.33, 0.36 + i as f32 * 0.14, 0.34, 0.05), 0.0, ACCENT);
+                p.rect_filled(at(0.33, 0.36 + i as f32 * 0.14, 0.34, 0.05), 0.0, ICON_BLUE);
             }
         }
         AppKind::Calculator => {
@@ -133,13 +145,288 @@ fn draw_icon(p: &egui::Painter, r: Rect, kind: AppKind) {
             p.circle_filled(c, s * 0.12, body);
         }
         AppKind::About => {
-            p.rect_filled(r, round, ACCENT);
+            p.rect_filled(r, round, ICON_BLUE);
             let c = r.center();
             let s = r.width();
             p.circle_filled(c, s * 0.32, white);
-            p.text(c, Align2::CENTER_CENTER, "i", FontId::proportional(s * 0.5), ACCENT);
+            p.text(c, Align2::CENTER_CENTER, "i", FontId::proportional(s * 0.5), ICON_BLUE);
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Preferences and wallpaper
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Wallpaper {
+    Dusk,
+    Hills,
+    Aurora,
+    Accent,
+}
+
+impl Wallpaper {
+    const ALL: [Wallpaper; 4] = [
+        Wallpaper::Dusk,
+        Wallpaper::Hills,
+        Wallpaper::Aurora,
+        Wallpaper::Accent,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Wallpaper::Dusk => "Dusk",
+            Wallpaper::Hills => "Hills",
+            Wallpaper::Aurora => "Aurora",
+            Wallpaper::Accent => "Accent",
+        }
+    }
+}
+
+/// Everything the user can change in Settings.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Prefs {
+    dark: bool,
+    /// Index into `ACCENTS`.
+    accent: usize,
+    wallpaper: Wallpaper,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Self {
+            dark: true,
+            accent: 0,
+            wallpaper: Wallpaper::Dusk,
+        }
+    }
+}
+
+impl Prefs {
+    fn accent(&self) -> Color32 {
+        ACCENTS[self.accent].1
+    }
+
+    /// Reads saved settings; anything missing or unknown keeps its default.
+    fn load(storage: &dyn eframe::Storage) -> Self {
+        let mut prefs = Self::default();
+        if let Some(theme) = storage.get_string("theme") {
+            prefs.dark = theme != "light";
+        }
+        if let Some(name) = storage.get_string("accent") {
+            if let Some(i) = ACCENTS.iter().position(|(n, _)| *n == name) {
+                prefs.accent = i;
+            }
+        }
+        if let Some(name) = storage.get_string("wallpaper") {
+            if let Some(w) = Wallpaper::ALL.into_iter().find(|w| w.name() == name) {
+                prefs.wallpaper = w;
+            }
+        }
+        prefs
+    }
+
+    fn store(&self, storage: &mut dyn eframe::Storage) {
+        let theme = if self.dark { "dark" } else { "light" };
+        storage.set_string("theme", theme.to_owned());
+        storage.set_string("accent", ACCENTS[self.accent].0.to_owned());
+        storage.set_string("wallpaper", self.wallpaper.name().to_owned());
+    }
+}
+
+/// Fills the band between two curves with a vertical colour blend. `curve`
+/// maps 0.0..=1.0 across `area` to the (top, bottom) y positions.
+fn fill_band(
+    p: &egui::Painter,
+    area: Rect,
+    steps: usize,
+    colors: (Color32, Color32),
+    curve: impl Fn(f32) -> (f32, f32),
+) {
+    let mut mesh = egui::Mesh::default();
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let x = area.left() + area.width() * t;
+        let (top, bottom) = curve(t);
+        mesh.colored_vertex(Pos2::new(x, top), colors.0);
+        mesh.colored_vertex(Pos2::new(x, bottom), colors.1);
+        if i > 0 {
+            let v = 2 * i as u32;
+            mesh.add_triangle(v - 2, v - 1, v);
+            mesh.add_triangle(v - 1, v, v + 1);
+        }
+    }
+    p.add(mesh);
+}
+
+/// A soft disc of light that fades to nothing at its edge.
+fn glow(p: &egui::Painter, center: Pos2, radius: f32, color: Color32) {
+    const SIDES: u32 = 48;
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(center, color);
+    for i in 0..SIDES {
+        let a = i as f32 / SIDES as f32 * std::f32::consts::TAU;
+        let rim = center + Vec2::angled(a) * radius;
+        mesh.colored_vertex(rim, Color32::TRANSPARENT);
+        mesh.add_triangle(0, 1 + i, 1 + (i + 1) % SIDES);
+    }
+    p.add(mesh);
+}
+
+/// Paints a wallpaper into `area`, at any size (Settings uses it for previews).
+fn draw_wallpaper(p: &egui::Painter, area: Rect, prefs: &Prefs) {
+    let p = &p.with_clip_rect(area.intersect(p.clip_rect()));
+    let dark = prefs.dark;
+    let rgb = Color32::from_rgb;
+    let pick = |d: Color32, l: Color32| if dark { d } else { l };
+    let at = |x: f32, y: f32| area.min + Vec2::new(x * area.width(), y * area.height());
+    let sky = |top, bottom| {
+        fill_band(p, area, 1, (top, bottom), |_| (area.top(), area.bottom()));
+    };
+
+    match prefs.wallpaper {
+        Wallpaper::Dusk => {
+            sky(
+                pick(rgb(12, 40, 92), rgb(120, 170, 230)),
+                pick(rgb(90, 30, 110), rgb(230, 150, 200)),
+            );
+            let light = pick(rgb(230, 90, 150), rgb(255, 220, 190));
+            glow(p, at(0.8, 0.95), area.width() * 0.5, light.gamma_multiply(0.45));
+            let cool = pick(rgb(40, 120, 220), rgb(200, 230, 255));
+            glow(p, at(0.2, 0.1), area.width() * 0.45, cool.gamma_multiply(0.35));
+        }
+        Wallpaper::Hills => {
+            sky(
+                pick(rgb(18, 22, 54), rgb(110, 180, 232)),
+                pick(rgb(196, 92, 84), rgb(255, 226, 190)),
+            );
+            let sun = at(0.7, 0.45);
+            let r = area.height() * 0.09;
+            let light = pick(rgb(255, 190, 130), rgb(255, 250, 225));
+            glow(p, sun, r * 4.0, light.gamma_multiply(0.5));
+            p.circle_filled(sun, r, light);
+            // Far to near: (height, wave count, phase, dark colour, light colour).
+            let ridges = [
+                (0.60, 1.3, 0.4, rgb(96, 54, 92), rgb(134, 178, 190)),
+                (0.71, 1.9, 2.1, rgb(58, 38, 78), rgb(92, 150, 140)),
+                (0.83, 1.1, 4.0, rgb(26, 22, 50), rgb(52, 112, 92)),
+            ];
+            for (base, waves, phase, d, l) in ridges {
+                let top = pick(d, l);
+                let foot = mix(top, Color32::BLACK, 0.25);
+                fill_band(p, area, 96, (top, foot), |t| {
+                    let a = t * waves * std::f32::consts::TAU + phase;
+                    let h = base + 0.045 * a.sin() + 0.018 * (a * 2.7).sin();
+                    (area.top() + area.height() * h, area.bottom())
+                });
+            }
+        }
+        Wallpaper::Aurora => {
+            sky(
+                pick(rgb(5, 10, 28), rgb(176, 208, 236)),
+                pick(rgb(14, 44, 62), rgb(236, 240, 250)),
+            );
+            if dark {
+                // Fixed pseudo-random stars, so they don't move between frames.
+                for i in 0..90 {
+                    let i = i as f32;
+                    let pos = at((i * 0.618_034).fract(), (i * 0.754_878).fract() * 0.7);
+                    let size = area.width() / 1280.0 * (0.6 + (i * 0.37).fract());
+                    p.circle_filled(pos, size, Color32::from_white_alpha(120));
+                }
+            }
+            let ribbons = [
+                (0.50, 0.42, 0.0, rgb(40, 220, 150)),
+                (0.62, 0.36, 1.7, rgb(50, 160, 230)),
+                (0.74, 0.34, 3.1, rgb(150, 90, 230)),
+            ];
+            for (base, tall, phase, color) in ribbons {
+                let color = color.gamma_multiply(if dark { 0.5 } else { 0.4 });
+                fill_band(p, area, 96, (Color32::TRANSPARENT, color), |t| {
+                    let a = t * 5.0 + phase;
+                    let low = base + 0.07 * a.sin() + 0.02 * (a * 2.3).sin();
+                    let high = low - tall * (0.75 + 0.25 * (a * 1.4).cos());
+                    let y = |f: f32| area.top() + area.height() * f;
+                    (y(high), y(low))
+                });
+                // Fade out below the bright lower edge too.
+                fill_band(p, area, 96, (color, Color32::TRANSPARENT), |t| {
+                    let a = t * 5.0 + phase;
+                    let low = base + 0.07 * a.sin() + 0.02 * (a * 2.3).sin();
+                    let y = |f: f32| area.top() + area.height() * f;
+                    (y(low), y(low + 0.08))
+                });
+            }
+        }
+        Wallpaper::Accent => {
+            let accent = prefs.accent();
+            let end = pick(Color32::BLACK, Color32::WHITE);
+            sky(mix(accent, end, 0.3), mix(accent, end, 0.75));
+            let light = mix(accent, Color32::WHITE, 0.3).gamma_multiply(0.4);
+            glow(p, at(0.5, 0.0), area.width() * 0.55, light);
+        }
+    }
+}
+
+fn settings_ui(ui: &mut egui::Ui, prefs: &mut Prefs) {
+    ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.heading("Settings");
+            ui.add_space(6.0);
+            ui.checkbox(&mut prefs.dark, "Dark mode");
+
+            ui.add_space(12.0);
+            ui.label(RichText::new("Accent colour").strong());
+            ui.horizontal_wrapped(|ui| {
+                for (i, (name, color)) in ACCENTS.iter().enumerate() {
+                    let (r, resp) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
+                    let grow = if resp.hovered() { 1.0 } else { 0.0 };
+                    ui.painter().circle_filled(r.center(), 11.0 + grow, *color);
+                    if prefs.accent == i {
+                        let ring = Stroke::new(2.0_f32, ui.visuals().strong_text_color());
+                        ui.painter().circle_stroke(r.center(), 15.0, ring);
+                    }
+                    if resp.on_hover_text(*name).clicked() {
+                        prefs.accent = i;
+                    }
+                }
+            });
+
+            ui.add_space(12.0);
+            ui.label(RichText::new("Wallpaper").strong());
+            ui.horizontal_wrapped(|ui| {
+                for wallpaper in Wallpaper::ALL {
+                    let (r, resp) =
+                        ui.allocate_exact_size(Vec2::new(112.0, 90.0), Sense::click());
+                    let thumb = Rect::from_min_size(r.min, Vec2::new(112.0, 68.0)).shrink(3.0);
+                    let preview = Prefs {
+                        wallpaper,
+                        ..*prefs
+                    };
+                    draw_wallpaper(ui.painter(), thumb, &preview);
+                    let stroke = if prefs.wallpaper == wallpaper {
+                        Stroke::new(2.5_f32, prefs.accent())
+                    } else if resp.hovered() {
+                        Stroke::new(1.5_f32, ui.visuals().text_color())
+                    } else {
+                        Stroke::new(1.0_f32, Color32::from_gray(120))
+                    };
+                    ui.painter().rect_stroke(thumb.expand(1.0), 3.0, stroke);
+                    ui.painter().text(
+                        Pos2::new(r.center().x, r.bottom() - 10.0),
+                        Align2::CENTER_CENTER,
+                        wallpaper.name(),
+                        FontId::proportional(12.5),
+                        ui.visuals().text_color(),
+                    );
+                    if resp.clicked() {
+                        prefs.wallpaper = wallpaper;
+                    }
+                }
+            });
+        });
 }
 
 // ---------------------------------------------------------------------------
@@ -700,6 +987,122 @@ fn home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/"))
 }
 
+/// Broad file type, used to choose an icon.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FileKind {
+    Folder,
+    Text,
+    Code,
+    Image,
+    Media,
+    Archive,
+    Other,
+}
+
+impl FileKind {
+    fn of(name: &str, is_dir: bool) -> Self {
+        if is_dir {
+            return FileKind::Folder;
+        }
+        let ext = Path::new(name)
+            .extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        match ext.as_str() {
+            "txt" | "md" | "log" | "csv" | "pdf" | "doc" | "docx" | "odt" | "rtf" => FileKind::Text,
+            "rs" | "py" | "js" | "ts" | "tsx" | "jsx" | "c" | "h" | "cpp" | "hpp" | "go"
+            | "java" | "kt" | "rb" | "php" | "swift" | "dart" | "sh" | "html" | "css" | "json"
+            | "toml" | "yaml" | "yml" | "xml" | "sql" | "lua" => FileKind::Code,
+            "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "bmp" | "ico" | "avif" | "heic" => {
+                FileKind::Image
+            }
+            "mp3" | "wav" | "flac" | "ogg" | "m4a" | "mp4" | "mkv" | "webm" | "mov" | "avi" => {
+                FileKind::Media
+            }
+            "zip" | "tar" | "gz" | "xz" | "zst" | "bz2" | "7z" | "rar" | "deb" | "rpm" | "iso" => {
+                FileKind::Archive
+            }
+            _ => FileKind::Other,
+        }
+    }
+}
+
+/// Draws a small file-type icon, scaled to fit `r`.
+fn draw_file_icon(p: &egui::Painter, r: Rect, kind: FileKind) {
+    let pt = |x: f32, y: f32| r.min + Vec2::new(x * r.width(), y * r.height());
+    let part = |x0, y0, x1, y1| Rect::from_min_max(pt(x0, y0), pt(x1, y1));
+    let white = Color32::WHITE;
+    if kind == FileKind::Folder {
+        let back = Color32::from_rgb(214, 150, 20);
+        p.rect_filled(part(0.02, 0.12, 0.48, 0.5), 2.0, back);
+        p.rect_filled(part(0.02, 0.24, 0.98, 0.88), 2.0, Color32::from_rgb(250, 192, 56));
+        return;
+    }
+    let color = match kind {
+        FileKind::Text => Color32::from_rgb(60, 130, 210),
+        FileKind::Code => Color32::from_rgb(110, 90, 200),
+        FileKind::Image => Color32::from_rgb(30, 150, 110),
+        FileKind::Media => Color32::from_rgb(205, 70, 110),
+        FileKind::Archive => Color32::from_rgb(170, 115, 50),
+        FileKind::Folder | FileKind::Other => Color32::from_gray(130),
+    };
+    p.rect_filled(part(0.12, 0.02, 0.88, 0.98), 2.5, color);
+    let line = Stroke::new(r.width() * 0.09, white);
+    match kind {
+        FileKind::Text => {
+            for (y, end) in [(0.3, 0.72), (0.5, 0.72), (0.7, 0.55)] {
+                p.line_segment([pt(0.28, y), pt(end, y)], line);
+            }
+        }
+        FileKind::Code => {
+            p.line_segment([pt(0.42, 0.32), pt(0.27, 0.5)], line);
+            p.line_segment([pt(0.27, 0.5), pt(0.42, 0.68)], line);
+            p.line_segment([pt(0.58, 0.32), pt(0.73, 0.5)], line);
+            p.line_segment([pt(0.73, 0.5), pt(0.58, 0.68)], line);
+        }
+        FileKind::Image => {
+            p.circle_filled(pt(0.36, 0.32), r.width() * 0.08, white);
+            let peak = vec![pt(0.22, 0.78), pt(0.52, 0.42), pt(0.78, 0.78)];
+            p.add(egui::Shape::convex_polygon(peak, white, Stroke::NONE));
+        }
+        FileKind::Media => {
+            let play = vec![pt(0.38, 0.3), pt(0.72, 0.5), pt(0.38, 0.7)];
+            p.add(egui::Shape::convex_polygon(play, white, Stroke::NONE));
+        }
+        FileKind::Archive => {
+            for (x, y) in [(0.4, 0.14), (0.52, 0.28), (0.4, 0.42), (0.52, 0.56)] {
+                p.rect_filled(part(x, y, x + 0.12, y + 0.12), 0.0, white);
+            }
+        }
+        FileKind::Folder | FileKind::Other => {}
+    }
+}
+
+/// One line in File Explorer. Returns true when clicked.
+fn file_row(ui: &mut egui::Ui, name: &str, is_dir: bool, height: f32) -> bool {
+    let size = Vec2::new(ui.available_width(), height);
+    let (r, resp) = ui.allocate_exact_size(size, Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
+    if resp.hovered() {
+        let fill = ui.visuals().widgets.hovered.weak_bg_fill;
+        ui.painter().rect_filled(r, 4.0, fill);
+    }
+    let icon = Rect::from_center_size(
+        Pos2::new(r.left() + 16.0, r.center().y),
+        Vec2::splat(18.0),
+    );
+    draw_file_icon(ui.painter(), icon, FileKind::of(name, is_dir));
+    let clip = r.intersect(ui.clip_rect());
+    ui.painter().with_clip_rect(clip).text(
+        Pos2::new(r.left() + 34.0, r.center().y),
+        Align2::LEFT_CENTER,
+        name,
+        FontId::proportional(13.0),
+        ui.visuals().text_color(),
+    );
+    resp.clicked()
+}
+
 /// Shows the current folder. Returns a file the user asked to open.
 fn explorer_ui(ui: &mut egui::Ui, ex: &mut Explorer) -> Option<PathBuf> {
     ui.horizontal(|ui| {
@@ -718,18 +1121,18 @@ fn explorer_ui(ui: &mut egui::Ui, ex: &mut Explorer) -> Option<PathBuf> {
     }
 
     let mut clicked: Option<(String, bool)> = None;
-    ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        for (name, is_dir) in &ex.entries {
-            let label = if *is_dir {
-                format!("[DIR]  {name}")
-            } else {
-                format!("        {name}")
-            };
-            if ui.selectable_label(false, label).clicked() {
-                clicked = Some((name.clone(), *is_dir));
+    // Only the visible rows are drawn, so huge folders stay fast.
+    const ROW_H: f32 = 26.0;
+    ui.spacing_mut().item_spacing.y = 0.0;
+    ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show_rows(ui, ROW_H, ex.entries.len(), |ui, rows| {
+            for (name, is_dir) in &ex.entries[rows] {
+                if file_row(ui, name, *is_dir, ROW_H) {
+                    clicked = Some((name.clone(), *is_dir));
+                }
             }
-        }
-    });
+        });
     match clicked {
         Some((name, true)) => {
             ex.enter(&name);
@@ -747,16 +1150,25 @@ fn explorer_ui(ui: &mut egui::Ui, ex: &mut Explorer) -> Option<PathBuf> {
 struct TaskMgr {
     sys: System,
     last: Instant,
+    /// Recent readings from 0.0 to 1.0, oldest first, one per second.
+    cpu: VecDeque<f32>,
+    mem: VecDeque<f32>,
 }
 
 impl TaskMgr {
     fn new() -> Self {
-        let mut t = Self {
+        Self {
             sys: System::new_all(),
             last: Instant::now(),
-        };
-        t.refresh();
-        t
+            cpu: VecDeque::new(),
+            mem: VecDeque::new(),
+        }
+    }
+
+    /// Starts the graphs afresh, since nothing is sampled while closed.
+    fn clear_history(&mut self) {
+        self.cpu.clear();
+        self.mem.clear();
     }
 
     fn refresh(&mut self) {
@@ -764,33 +1176,92 @@ impl TaskMgr {
         self.sys.refresh_memory();
         self.sys.refresh_processes();
         self.last = Instant::now();
+
+        let cpu = self.sys.global_cpu_info().cpu_usage() / 100.0;
+        let total = self.sys.total_memory().max(1) as f32;
+        push_sample(&mut self.cpu, cpu);
+        push_sample(&mut self.mem, self.sys.used_memory() as f32 / total);
     }
+}
+
+/// All processes, biggest first. Linux also reports every thread as an entry
+/// with its parent's memory use, so those are left out.
+fn processes_by_memory(sys: &System) -> Vec<&sysinfo::Process> {
+    let mut procs: Vec<_> = sys
+        .processes()
+        .values()
+        .filter(|p| p.thread_kind().is_none())
+        .collect();
+    procs.sort_by_key(|p| std::cmp::Reverse(p.memory()));
+    procs
+}
+
+fn push_sample(history: &mut VecDeque<f32>, value: f32) {
+    history.push_back(value.clamp(0.0, 1.0));
+    while history.len() > HISTORY {
+        history.pop_front();
+    }
+}
+
+/// A titled line graph of the last minute, newest reading on the right.
+fn history_graph(ui: &mut egui::Ui, title: &str, value: &str, data: &VecDeque<f32>) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(title).strong());
+        ui.label(value);
+    });
+    let size = Vec2::new(ui.available_width(), 90.0);
+    let (r, _) = ui.allocate_exact_size(size, Sense::hover());
+    let p = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
+    let accent = ui.visuals().selection.bg_fill;
+    let faint = Stroke::new(1.0_f32, ui.visuals().text_color().gamma_multiply(0.12));
+    p.rect_filled(r, 4.0, ui.visuals().extreme_bg_color);
+    for i in 1..4 {
+        let f = i as f32 / 4.0;
+        p.hline(r.x_range(), r.top() + r.height() * f, faint);
+        p.vline(r.left() + r.width() * f, r.y_range(), faint);
+    }
+
+    let step = r.width() / (HISTORY - 1) as f32;
+    let start = r.right() - step * data.len().saturating_sub(1) as f32;
+    let points: Vec<Pos2> = data
+        .iter()
+        .enumerate()
+        .map(|(i, v)| Pos2::new(start + step * i as f32, r.bottom() - 1.0 - v * (r.height() - 3.0)))
+        .collect();
+    if points.len() > 1 {
+        let filled = Rect::from_min_max(Pos2::new(start, r.top()), r.max);
+        let steps = points.len() - 1;
+        let colors = (accent.gamma_multiply(0.45), accent.gamma_multiply(0.12));
+        fill_band(&p, filled, steps, colors, |t| {
+            (points[(t * steps as f32).round() as usize].y, r.bottom())
+        });
+        p.add(egui::Shape::line(points, Stroke::new(1.8_f32, accent)));
+    }
+    p.rect_stroke(r.shrink(0.5), 4.0, faint);
 }
 
 fn tasks_ui(ui: &mut egui::Ui, tm: &TaskMgr) {
     let sys = &tm.sys;
-
-    let cpu = sys.global_cpu_info().cpu_usage();
-    ui.label(format!("CPU: {cpu:.0}%"));
-    ui.add(egui::ProgressBar::new(cpu / 100.0).desired_width(f32::INFINITY));
-
-    let total = sys.total_memory() as f64;
-    let used = sys.used_memory() as f64;
-    let frac = if total > 0.0 { (used / total) as f32 } else { 0.0 };
-    ui.label(format!(
-        "Memory: {:.1} / {:.1} GB",
-        used / 1_073_741_824.0,
-        total / 1_073_741_824.0
-    ));
-    ui.add(egui::ProgressBar::new(frac).desired_width(f32::INFINITY));
+    let gb = |bytes: u64| bytes as f64 / 1_073_741_824.0;
+    let cpu = match tm.cpu.back() {
+        Some(v) => format!("{:.0}%", v * 100.0),
+        None => "...".to_owned(),
+    };
+    let mem = format!("{:.1} / {:.1} GB", gb(sys.used_memory()), gb(sys.total_memory()));
+    ui.columns(2, |cols| {
+        history_graph(&mut cols[0], "CPU", &cpu, &tm.cpu);
+        history_graph(&mut cols[1], "Memory", &mem, &tm.mem);
+    });
 
     ui.add_space(6.0);
-    let mut procs: Vec<_> = sys.processes().values().collect();
-    procs.sort_by_key(|p| std::cmp::Reverse(p.memory()));
+    let procs = processes_by_memory(sys);
     ui.label(format!("Processes: {}", procs.len()));
 
     ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        let column = (ui.available_width() - 24.0) / 2.0;
         egui::Grid::new("proc_grid")
+            .num_columns(2)
+            .min_col_width(column)
             .striped(true)
             .spacing([24.0, 4.0])
             .show(ui, |ui| {
@@ -1004,7 +1475,7 @@ struct Desktop {
     windows: Vec<AppWindow>,
     start_open: bool,
     search: String,
-    dark_mode: bool,
+    prefs: Prefs,
     start_button_rect: Option<Rect>,
     start_menu_rect: Option<Rect>,
     /// Focus the search box on the next frame.
@@ -1025,7 +1496,7 @@ impl Default for Desktop {
             windows: Vec::new(),
             start_open: false,
             search: String::new(),
-            dark_mode: true,
+            prefs: Prefs::default(),
             start_button_rect: None,
             start_menu_rect: None,
             focus_search: false,
@@ -1072,6 +1543,9 @@ impl Desktop {
     fn open_app(&mut self, kind: AppKind) {
         if kind == AppKind::Explorer {
             self.explorer.refresh();
+        }
+        if kind == AppKind::Tasks {
+            self.tasks.clear_history();
         }
         let n = self.windows.len() as f32;
         let pos = Pos2::new(120.0 + 32.0 * n, 70.0 + 32.0 * n);
@@ -1165,31 +1639,44 @@ impl eframe::App for Desktop {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.show(ctx);
     }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        self.prefs.store(storage);
+    }
+
+    /// Only our own settings are saved, not egui's scroll positions and such.
+    fn persist_egui_memory(&self) -> bool {
+        false
+    }
 }
 
 impl Desktop {
     /// Draws one frame. Separate from `update` so tests can run it headlessly.
     fn show(&mut self, ctx: &egui::Context) {
         // Theme (applied every frame so the Settings toggle takes effect immediately).
-        let mut visuals = if self.dark_mode {
+        let mut visuals = if self.prefs.dark {
             Visuals::dark()
         } else {
             Visuals::light()
         };
         visuals.window_rounding = Rounding::same(10.0);
-        visuals.selection.bg_fill = ACCENT;
+        visuals.selection.bg_fill = self.prefs.accent();
+        // Keep selected text readable on every accent colour.
+        visuals.selection.stroke.color = Color32::WHITE;
         ctx.set_visuals(visuals);
 
         // Only sample system stats while the Task Manager is open, once a second.
+        // Minimised counts as open, so the graphs have no gaps.
         let tasks_open = self
             .windows
             .iter()
-            .any(|w| w.kind == AppKind::Tasks && w.open && !w.minimized);
+            .any(|w| w.kind == AppKind::Tasks && w.open);
         if tasks_open && self.tasks.last.elapsed() >= Duration::from_secs(1) {
             self.tasks.refresh();
         }
 
-        let dark = self.dark_mode;
+        let dark = self.prefs.dark;
+        let accent = self.prefs.accent();
         let pressed = ctx.input(|i| i.pointer.primary_pressed());
         let pointer = ctx.input(|i| i.pointer.interact_pos());
         let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
@@ -1270,7 +1757,7 @@ impl Desktop {
                         Pos2::new(c.x + dx * off, c.y + dy * off),
                         Vec2::splat(8.0),
                     );
-                    ui.painter().rect_filled(sq, 1.0, ACCENT);
+                    ui.painter().rect_filled(sq, 1.0, accent);
                 }
                 if resp.clicked() {
                     toggle_start = true;
@@ -1290,7 +1777,7 @@ impl Desktop {
                         ui.painter().circle_filled(
                             Pos2::new(r.center().x, bar.bottom() - 5.0),
                             2.5,
-                            ACCENT,
+                            accent,
                         );
                     }
                     if resp.clicked() {
@@ -1332,25 +1819,7 @@ impl Desktop {
             .frame(Frame::none())
             .show(ctx, |ui| {
                 let area = ui.max_rect();
-                let top = if dark {
-                    Color32::from_rgb(12, 40, 92)
-                } else {
-                    Color32::from_rgb(120, 170, 230)
-                };
-                let bottom = if dark {
-                    Color32::from_rgb(90, 30, 110)
-                } else {
-                    Color32::from_rgb(230, 150, 200)
-                };
-                for i in 0..BANDS {
-                    let t0 = i as f32 / BANDS as f32;
-                    let t1 = (i + 1) as f32 / BANDS as f32;
-                    let r = Rect::from_min_max(
-                        Pos2::new(area.left(), area.top() + area.height() * t0),
-                        Pos2::new(area.right(), area.top() + area.height() * t1 + 1.0),
-                    );
-                    ui.painter().rect_filled(r, 0.0, mix(top, bottom, t0));
-                }
+                draw_wallpaper(ui.painter(), area, &self.prefs);
 
                 for (i, kind) in AppKind::ALL.iter().enumerate() {
                     // Two columns of icons so six fit on a normal screen height.
@@ -1369,13 +1838,19 @@ impl Desktop {
                         Vec2::splat(40.0),
                     );
                     draw_icon(ui.painter(), icon, *kind);
-                    ui.painter().text(
-                        Pos2::new(r.center().x, r.bottom() - 10.0),
-                        Align2::CENTER_CENTER,
-                        kind.name(),
-                        FontId::proportional(12.0),
-                        Color32::WHITE,
-                    );
+                    // A shadow keeps the label readable on light wallpapers.
+                    for (offset, color) in [
+                        (1.0, Color32::from_black_alpha(190)),
+                        (0.0, Color32::WHITE),
+                    ] {
+                        ui.painter().text(
+                            Pos2::new(r.center().x + offset, r.bottom() - 10.0 + offset),
+                            Align2::CENTER_CENTER,
+                            kind.name(),
+                            FontId::proportional(12.0),
+                            color,
+                        );
+                    }
                     if resp.double_clicked() {
                         desktop_app = Some(*kind);
                     }
@@ -1421,8 +1896,8 @@ impl Desktop {
                         p.rect(
                             r,
                             10.0,
-                            ACCENT.gamma_multiply(0.3),
-                            Stroke::new(1.5_f32, ACCENT),
+                            accent.gamma_multiply(0.3),
+                            Stroke::new(1.5_f32, accent),
                         );
                     }
                     Frame::window(ui.style())
@@ -1532,11 +2007,7 @@ impl Desktop {
                                         open_file = explorer_ui(ui, &mut self.explorer);
                                     }
                                     AppKind::Tasks => tasks_ui(ui, &self.tasks),
-                                    AppKind::Settings => {
-                                        ui.heading("Settings");
-                                        ui.checkbox(&mut self.dark_mode, "Dark mode");
-                                        ui.label("Accent colour: #0078D4");
-                                    }
+                                    AppKind::Settings => settings_ui(ui, &mut self.prefs),
                                     AppKind::About => {
                                         ui.heading("Oxide Desktop");
                                         ui.label("A desktop environment simulation written in Rust with egui.");
@@ -1704,7 +2175,13 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Oxide Desktop",
         options,
-        Box::new(|_cc| Ok(Box::new(Desktop::default()))),
+        Box::new(|cc| {
+            let mut desktop = Desktop::default();
+            if let Some(storage) = cc.storage {
+                desktop.prefs = Prefs::load(storage);
+            }
+            Ok(Box::new(desktop))
+        }),
     )
 }
 
@@ -1862,6 +2339,75 @@ mod tests {
         fs::write(&path, [1, 0, 2]).unwrap();
         assert!(read_text(&path).is_err());
         assert!(read_text(&dir.0).is_err());
+    }
+
+    #[derive(Default)]
+    struct FakeStorage(std::collections::HashMap<String, String>);
+
+    impl eframe::Storage for FakeStorage {
+        fn get_string(&self, key: &str) -> Option<String> {
+            self.0.get(key).cloned()
+        }
+        fn set_string(&mut self, key: &str, value: String) {
+            self.0.insert(key.to_owned(), value);
+        }
+        fn flush(&mut self) {}
+    }
+
+    #[test]
+    fn settings_survive_a_restart_and_ignore_junk() {
+        use eframe::Storage as _;
+        let mut storage = FakeStorage::default();
+        assert_eq!(Prefs::load(&storage), Prefs::default());
+        let prefs = Prefs {
+            dark: false,
+            accent: 3,
+            wallpaper: Wallpaper::Aurora,
+        };
+        prefs.store(&mut storage);
+        assert_eq!(Prefs::load(&storage), prefs);
+
+        storage.set_string("accent", "Plaid".to_owned());
+        storage.set_string("wallpaper", String::new());
+        let loaded = Prefs::load(&storage);
+        assert_eq!((loaded.accent, loaded.wallpaper), (0, Wallpaper::Dusk));
+    }
+
+    #[test]
+    fn file_kinds_come_from_extensions() {
+        assert_eq!(FileKind::of("photos.zip", true), FileKind::Folder);
+        assert_eq!(FileKind::of("main.rs", false), FileKind::Code);
+        assert_eq!(FileKind::of("CAT.JPG", false), FileKind::Image);
+        assert_eq!(FileKind::of("backup.tar.gz", false), FileKind::Archive);
+        assert_eq!(FileKind::of(".bashrc", false), FileKind::Other);
+    }
+
+    #[test]
+    fn task_manager_lists_processes_but_not_threads() {
+        let (stop, wait) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::Builder::new()
+            .name("oxide-thread".to_owned())
+            .spawn(move || wait.recv())
+            .unwrap();
+        let sys = System::new_all();
+        let procs = processes_by_memory(&sys);
+        let me = sysinfo::Pid::from_u32(std::process::id());
+        assert!(procs.iter().any(|p| p.pid() == me));
+        assert!(procs.iter().all(|p| p.name() != "oxide-thread"));
+        drop(stop);
+        let _ = thread.join().unwrap();
+    }
+
+    #[test]
+    fn graph_history_keeps_only_the_last_minute() {
+        let mut h = VecDeque::new();
+        for i in 0..HISTORY + 5 {
+            push_sample(&mut h, i as f32 / 100.0);
+        }
+        assert_eq!(h.len(), HISTORY);
+        assert_eq!(h[0], 0.05);
+        push_sample(&mut h, 7.0);
+        assert_eq!(h.back(), Some(&1.0));
     }
 
     // ---- Whole-desktop tests, driven by simulated input ----------------------
@@ -2031,6 +2577,23 @@ mod tests {
         let commands = &out.viewport_output[&egui::ViewportId::ROOT].commands;
         assert!(commands.contains(&egui::ViewportCommand::CancelClose));
         assert_eq!(h.d.notepad.confirm, Some(After::Quit));
+    }
+
+    #[test]
+    fn clicking_explorer_rows_enters_folders_and_opens_files() {
+        let dir = TempDir::new("rows");
+        fs::create_dir(dir.0.join("sub")).unwrap();
+        fs::write(dir.0.join("sub/note.txt"), "from a click").unwrap();
+        let mut h = Harness::new(&[AppKind::Explorer]);
+        h.d.explorer.path = dir.0.clone();
+        h.d.explorer.refresh();
+        h.frame(vec![]);
+        // Title bar, toolbar and separator sit above the first row.
+        let first_row = h.window(AppKind::Explorer).pos + Vec2::new(120.0, 84.0);
+        h.click(first_row);
+        assert_eq!(h.d.explorer.path, dir.0.join("sub"));
+        h.click(first_row);
+        assert_eq!(h.d.notepad.text, "from a click");
     }
 
     #[test]

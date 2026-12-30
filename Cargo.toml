@@ -4,6 +4,6 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-eframe = "0.29"
+eframe = { version = "0.29", features = ["persistence"] }
 chrono = "0.4"
 sysinfo = "0.30"
