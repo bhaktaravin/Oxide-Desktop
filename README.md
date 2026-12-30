@@ -4,9 +4,7 @@ A small desktop environment simulation written in Rust with [egui](https://githu
 
 It is not a real shell or compositor: it doesn't manage your system's windows or replace your desktop.
 
-<!-- Demo GIF: save it as docs/demo.gif, then replace this comment with
-![Oxide Desktop demo](docs/demo.gif)
--->
+![Oxide Desktop demo: opening the Start menu, Notepad and Task Manager](docs/demo.gif)
 
 ## Features
 
