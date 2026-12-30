@@ -71,3 +71,7 @@ Besides unit tests, the suite runs the whole desktop without a display and sends
 
 - [ ] Window animations
 - [ ] Browser demo using WebAssembly
+
+## License
+
+[MIT](LICENSE)
