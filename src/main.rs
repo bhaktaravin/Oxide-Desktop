@@ -1,4 +1,4 @@
-//! A Windows 11-style desktop shell written in Rust with egui/eframe.
+//! Oxide Desktop: a Windows 11-style desktop shell written in Rust with egui/eframe.
 //!
 //! Features:
 //! - gradient wallpaper with desktop icons (double-click to open)
@@ -6,16 +6,18 @@
 //! - Start menu with search, app launcher and "Shut down"
 //! - app windows: drag by title bar, resize from the corner grip,
 //!   minimise / maximise / close buttons, double-click title to maximise
-//! - apps: Notepad, Calculator, File Explorer, Task Manager, Settings, About
+//! - window snapping: drag to an edge or corner for halves, quarters or full size
+//! - apps: Notepad (open / save), Calculator (mouse or keyboard), File Explorer
+//!   (opens text files in Notepad), Task Manager, Settings, About
 //! - dark / light theme (Settings app)
 
 use chrono::Local;
 use eframe::egui::{
     self, Align2, Color32, FontId, Frame, Id, Margin, Pos2, Rect, RichText, Rounding, ScrollArea,
-    Sense, Stroke, TextEdit, Vec2, Visuals,
+    Sense, Stroke, TextEdit, UiBuilder, Vec2, Visuals,
 };
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use sysinfo::System;
 
@@ -27,6 +29,14 @@ const BANDS: usize = 64;
 const HEADER_H: f32 = 32.0;
 const CAPTION_W: f32 = 46.0;
 const MIN_WIN: Vec2 = Vec2 { x: 260.0, y: 200.0 };
+/// How close to a screen edge the pointer must be to snap a dragged window.
+const SNAP_EDGE: f32 = 8.0;
+/// Distance from a corner, along the edge, that snaps to a quarter.
+const SNAP_CORNER: f32 = 90.0;
+/// How much of a window must stay reachable when it is dragged off screen.
+const KEEP_VISIBLE: f32 = 120.0;
+/// Largest file Notepad will open.
+const MAX_TEXT_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum AppKind {
@@ -155,7 +165,8 @@ impl Calc {
         }
     }
 
-    /// Handles one button label: digits, ".", "+", "-", "*", "/", "=" or "C".
+    /// Handles one button label: digits, ".", "+", "-", "*", "/", "=", "C"
+    /// or "<" (backspace).
     fn press(&mut self, key: &str) {
         match key {
             "C" => *self = Self::new(),
@@ -165,6 +176,7 @@ impl Calc {
             "*" => self.operator('*'),
             "/" => self.operator('/'),
             "." => self.dot(),
+            "<" => self.backspace(),
             other => {
                 if let Some(c) = other.chars().next() {
                     if c.is_ascii_digit() {
@@ -196,6 +208,17 @@ impl Calc {
             self.fresh = false;
         } else if !self.display.contains('.') {
             self.display.push('.');
+        }
+    }
+
+    /// Deletes the last typed digit. Results and errors are left alone.
+    fn backspace(&mut self) {
+        if self.fresh {
+            return;
+        }
+        self.display.pop();
+        if self.display.is_empty() {
+            self.display = "0".to_owned();
         }
     }
 
@@ -284,36 +307,336 @@ fn format_num(v: f64) -> String {
     }
 }
 
-fn calculator_ui(ui: &mut egui::Ui, calc: &mut Calc) {
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        ui.label(RichText::new(calc.display.as_str()).size(28.0).strong());
-    });
-    ui.add_space(8.0);
-
-    let rows = [
-        ["7", "8", "9", "/"],
-        ["4", "5", "6", "*"],
-        ["1", "2", "3", "-"],
-        ["0", ".", "C", "+"],
-    ];
-    egui::Grid::new("calc_grid")
-        .spacing([6.0, 6.0])
-        .show(ui, |ui| {
-            for row in rows {
-                for key in row {
-                    if ui.add_sized([56.0, 44.0], egui::Button::new(key)).clicked() {
-                        calc.press(key);
+/// Translates keyboard input into calculator button labels, in typed order.
+fn calc_keys(events: &[egui::Event]) -> Vec<String> {
+    let mut keys = Vec::new();
+    for event in events {
+        match event {
+            egui::Event::Text(text) => {
+                for c in text.chars() {
+                    match c {
+                        '0'..='9' | '.' | '+' | '-' | '*' | '/' | '=' => keys.push(c.to_string()),
+                        'c' | 'C' => keys.push("C".to_owned()),
+                        _ => {}
                     }
                 }
-                ui.end_row();
+            }
+            egui::Event::Key {
+                key, pressed: true, ..
+            } => match key {
+                egui::Key::Enter => keys.push("=".to_owned()),
+                egui::Key::Escape | egui::Key::Delete => keys.push("C".to_owned()),
+                egui::Key::Backspace => keys.push("<".to_owned()),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    keys
+}
+
+fn calculator_ui(ui: &mut egui::Ui, calc: &mut Calc) {
+    const PAD: f32 = 6.0;
+    const DISPLAY_H: f32 = 44.0;
+    let area = ui.available_rect_before_wrap();
+
+    // Shrink the digits when a long number would not fit.
+    let len = calc.display.len().max(1) as f32;
+    let size = (area.width() / (len * 0.6)).clamp(10.0, 32.0);
+    ui.painter().text(
+        Pos2::new(area.right() - 4.0, area.top() + DISPLAY_H / 2.0),
+        Align2::RIGHT_CENTER,
+        &calc.display,
+        FontId::proportional(size),
+        ui.visuals().strong_text_color(),
+    );
+
+    // Buttons share whatever space the window has.
+    let rows: [&[&str]; 5] = [
+        &["7", "8", "9", "/"],
+        &["4", "5", "6", "*"],
+        &["1", "2", "3", "-"],
+        &["0", ".", "C", "+"],
+        &["="],
+    ];
+    let top = area.top() + DISPLAY_H + PAD;
+    let row_h = (area.bottom() - top - PAD * (rows.len() - 1) as f32) / rows.len() as f32;
+    for (r, row) in rows.iter().enumerate() {
+        let w = (area.width() - PAD * (row.len() - 1) as f32) / row.len() as f32;
+        for (c, key) in row.iter().enumerate() {
+            let rect = Rect::from_min_size(
+                Pos2::new(
+                    area.left() + c as f32 * (w + PAD),
+                    top + r as f32 * (row_h + PAD),
+                ),
+                Vec2::new(w, row_h),
+            );
+            let label = RichText::new(*key).size(18.0);
+            if ui.put(rect, egui::Button::new(label)).clicked() {
+                calc.press(key);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Notepad
+// ---------------------------------------------------------------------------
+
+/// Something that would discard the current document.
+#[derive(Clone, Debug, PartialEq)]
+enum After {
+    Close,
+    New,
+    Open(PathBuf),
+    Quit,
+}
+
+/// The path row shown for "Open" and "Save as".
+struct PathPrompt {
+    saving: bool,
+    input: String,
+    /// Existing file the user has been warned about overwriting.
+    overwrite: Option<PathBuf>,
+    /// True until the text field has been given keyboard focus.
+    focus: bool,
+}
+
+struct Notepad {
+    text: String,
+    /// The text as last saved or loaded, used to detect unsaved changes.
+    saved: String,
+    path: Option<PathBuf>,
+    prompt: Option<PathPrompt>,
+    /// Waiting for the user to decide about unsaved changes.
+    confirm: Option<After>,
+    /// Cleared to go ahead; carried out by the desktop.
+    ready: Option<After>,
+    status: String,
+}
+
+impl Notepad {
+    fn new(text: &str) -> Self {
+        Self {
+            text: text.to_owned(),
+            saved: text.to_owned(),
+            path: None,
+            prompt: None,
+            confirm: None,
+            ready: None,
+            status: String::new(),
+        }
+    }
+
+    fn dirty(&self) -> bool {
+        self.text != self.saved
+    }
+
+    fn title(&self) -> String {
+        let name = match self.path.as_ref().and_then(|p| p.file_name()) {
+            Some(n) => n.to_string_lossy().into_owned(),
+            None => "Untitled".to_owned(),
+        };
+        let mark = if self.dirty() { "*" } else { "" };
+        format!("{mark}{name} - Notepad")
+    }
+
+    /// Runs `action` now if nothing would be lost, otherwise asks first.
+    fn request(&mut self, action: After) {
+        if self.dirty() {
+            self.confirm = Some(action);
+        } else {
+            self.ready = Some(action);
+        }
+    }
+
+    fn load(&mut self, path: PathBuf) {
+        match read_text(&path) {
+            Ok(text) => {
+                *self = Self::new(&text);
+                self.path = Some(path);
+            }
+            Err(e) => self.status = format!("Could not open {}: {e}", path.display()),
+        }
+    }
+
+    fn write_to(&mut self, path: PathBuf) {
+        match fs::write(&path, &self.text) {
+            Ok(()) => {
+                self.status = format!("Saved {}", path.display());
+                self.saved = self.text.clone();
+                self.path = Some(path);
+                self.prompt = None;
+                // Carry on with whatever was waiting for the save.
+                self.ready = self.confirm.take();
+            }
+            Err(e) => self.status = format!("Could not save {}: {e}", path.display()),
+        }
+    }
+
+    fn save(&mut self) {
+        match self.path.clone() {
+            Some(path) => self.write_to(path),
+            None => self.ask_path(true),
+        }
+    }
+
+    fn ask_path(&mut self, saving: bool) {
+        let input = match (&self.path, saving) {
+            (Some(p), _) => p.clone(),
+            (None, true) => home_dir().join("untitled.txt"),
+            (None, false) => home_dir().join(""),
+        };
+        self.status.clear();
+        self.prompt = Some(PathPrompt {
+            saving,
+            input: input.display().to_string(),
+            overwrite: None,
+            focus: true,
+        });
+    }
+
+    /// Acts on the path typed into the prompt.
+    fn submit_path(&mut self) {
+        let Some(prompt) = &mut self.prompt else {
+            return;
+        };
+        let path = expand_path(&prompt.input);
+        if !prompt.saving {
+            // Check first, so a typo does not cost the user their document.
+            match read_text(&path) {
+                Ok(_) => {
+                    self.prompt = None;
+                    self.request(After::Open(path));
+                }
+                Err(e) => self.status = format!("Could not open {}: {e}", path.display()),
+            }
+            return;
+        }
+        let is_current = self.path.as_ref() == Some(&path);
+        if path.exists() && !is_current && prompt.overwrite.as_ref() != Some(&path) {
+            self.status = if path.is_dir() {
+                format!("{} is a folder", path.display())
+            } else {
+                let warning = format!("{} already exists", path.display());
+                prompt.overwrite = Some(path);
+                warning
+            };
+            return;
+        }
+        self.write_to(path);
+    }
+}
+
+/// Reads a text file, refusing anything Notepad could not show or save safely.
+fn read_text(path: &Path) -> Result<String, String> {
+    let meta = fs::metadata(path).map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("not a regular file".to_owned());
+    }
+    if meta.len() > MAX_TEXT_BYTES {
+        return Err("file is larger than 2 MB".to_owned());
+    }
+    let bytes = fs::read(path).map_err(|e| e.to_string())?;
+    if bytes.contains(&0) {
+        return Err("not a text file".to_owned());
+    }
+    String::from_utf8(bytes).map_err(|_| "not a UTF-8 text file".to_owned())
+}
+
+/// Resolves "~" and relative paths against the home folder.
+fn expand_path(input: &str) -> PathBuf {
+    let input = input.trim();
+    let rest = input.strip_prefix("~/").unwrap_or(input);
+    if rest == "~" {
+        home_dir()
+    } else {
+        home_dir().join(rest)
+    }
+}
+
+fn notepad_ui(ui: &mut egui::Ui, np: &mut Notepad) {
+    ui.horizontal(|ui| {
+        if ui.button("New").clicked() {
+            np.request(After::New);
+        }
+        if ui.button("Open...").clicked() {
+            np.ask_path(false);
+        }
+        if ui.button("Save").clicked() {
+            np.save();
+        }
+        if ui.button("Save as...").clicked() {
+            np.ask_path(true);
+        }
+    });
+
+    if np.confirm.is_some() {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("You have unsaved changes.").strong());
+            if ui.button("Save changes").clicked() {
+                np.save();
+            }
+            if ui.button("Don't save").clicked() {
+                np.prompt = None;
+                np.ready = np.confirm.take();
+            }
+            if ui.button("Cancel").clicked() {
+                np.prompt = None;
+                np.confirm = None;
             }
         });
-    if ui
-        .add_sized([242.0, 44.0], egui::Button::new("="))
-        .clicked()
-    {
-        calc.press("=");
     }
+
+    let mut submit = false;
+    let mut cancel = false;
+    if let Some(prompt) = &mut np.prompt {
+        ui.horizontal(|ui| {
+            let action = match (prompt.saving, &prompt.overwrite) {
+                (false, _) => "Open file",
+                (true, None) => "Save file",
+                (true, Some(_)) => "Overwrite",
+            };
+            let field = ui.add(
+                TextEdit::singleline(&mut prompt.input)
+                    .id(Id::new("notepad_path"))
+                    .desired_width((ui.available_width() - 160.0).max(60.0)),
+            );
+            if prompt.focus {
+                field.request_focus();
+                prompt.focus = false;
+            }
+            if field.changed() {
+                prompt.overwrite = None;
+            }
+            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            submit = ui.button(action).clicked() || enter;
+            cancel = ui.button("Cancel").clicked();
+        });
+    }
+    if submit {
+        np.submit_path();
+    }
+    if cancel {
+        np.prompt = None;
+        np.status.clear();
+    }
+
+    if !np.status.is_empty() {
+        ui.label(RichText::new(np.status.as_str()).small());
+    }
+
+    let space = ui.available_size();
+    ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.add(
+                TextEdit::multiline(&mut np.text)
+                    .id(Id::new("notepad_text"))
+                    .desired_width(f32::INFINITY)
+                    .min_size(space),
+            );
+        });
 }
 
 // ---------------------------------------------------------------------------
@@ -344,7 +667,8 @@ impl Explorer {
             Ok(rd) => {
                 for entry in rd.flatten() {
                     let name = entry.file_name().to_string_lossy().into_owned();
-                    let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                    // Follows symlinks, so linked folders can be entered too.
+                    let is_dir = entry.path().is_dir();
                     self.entries.push((name, is_dir));
                 }
                 self.entries.sort_by(|a, b| {
@@ -376,7 +700,8 @@ fn home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/"))
 }
 
-fn explorer_ui(ui: &mut egui::Ui, ex: &mut Explorer) {
+/// Shows the current folder. Returns a file the user asked to open.
+fn explorer_ui(ui: &mut egui::Ui, ex: &mut Explorer) -> Option<PathBuf> {
     ui.horizontal(|ui| {
         if ui.button("Up").clicked() {
             ex.up();
@@ -392,21 +717,26 @@ fn explorer_ui(ui: &mut egui::Ui, ex: &mut Explorer) {
         ui.colored_label(Color32::from_rgb(210, 60, 60), err.as_str());
     }
 
-    let mut enter: Option<String> = None;
-    ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+    let mut clicked: Option<(String, bool)> = None;
+    ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         for (name, is_dir) in &ex.entries {
             let label = if *is_dir {
                 format!("[DIR]  {name}")
             } else {
                 format!("        {name}")
             };
-            if ui.selectable_label(false, label).clicked() && *is_dir {
-                enter = Some(name.clone());
+            if ui.selectable_label(false, label).clicked() {
+                clicked = Some((name.clone(), *is_dir));
             }
         }
     });
-    if let Some(name) = enter {
-        ex.enter(&name);
+    match clicked {
+        Some((name, true)) => {
+            ex.enter(&name);
+            None
+        }
+        Some((name, false)) => Some(ex.path.join(name)),
+        None => None,
     }
 }
 
@@ -459,7 +789,7 @@ fn tasks_ui(ui: &mut egui::Ui, tm: &TaskMgr) {
     procs.sort_by_key(|p| std::cmp::Reverse(p.memory()));
     ui.label(format!("Processes: {}", procs.len()));
 
-    ScrollArea::vertical().show(ui, |ui| {
+    ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         egui::Grid::new("proc_grid")
             .striped(true)
             .spacing([24.0, 4.0])
@@ -545,30 +875,129 @@ fn caption_button(ui: &mut egui::Ui, rect: Rect, id: Id, kind: Caption, maximize
 // Desktop
 // ---------------------------------------------------------------------------
 
+/// Where a window is docked.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Snap {
+    Maximized,
+    Left,
+    Right,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl Snap {
+    /// The snap zone under the pointer, if it is close enough to an edge.
+    /// `work` is the size of the area above the taskbar.
+    fn at(p: Pos2, work: Vec2) -> Option<Snap> {
+        let left = p.x <= SNAP_EDGE;
+        let right = p.x >= work.x - SNAP_EDGE;
+        let near_top = p.y <= SNAP_CORNER;
+        let near_bottom = p.y >= work.y - SNAP_CORNER;
+        match (left, right) {
+            (true, _) if near_top => Some(Snap::TopLeft),
+            (true, _) if near_bottom => Some(Snap::BottomLeft),
+            (true, _) => Some(Snap::Left),
+            (_, true) if near_top => Some(Snap::TopRight),
+            (_, true) if near_bottom => Some(Snap::BottomRight),
+            (_, true) => Some(Snap::Right),
+            _ if p.y <= SNAP_EDGE => Some(Snap::Maximized),
+            _ => None,
+        }
+    }
+
+    fn rect(self, work: Vec2) -> Rect {
+        let half = work / 2.0;
+        let (x, y, w, h) = match self {
+            Snap::Maximized => (0.0, 0.0, work.x, work.y),
+            Snap::Left => (0.0, 0.0, half.x, work.y),
+            Snap::Right => (half.x, 0.0, half.x, work.y),
+            Snap::TopLeft => (0.0, 0.0, half.x, half.y),
+            Snap::TopRight => (half.x, 0.0, half.x, half.y),
+            Snap::BottomLeft => (0.0, half.y, half.x, half.y),
+            Snap::BottomRight => (half.x, half.y, half.x, half.y),
+        };
+        Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, h))
+    }
+}
+
 struct AppWindow {
     kind: AppKind,
     open: bool,
     minimized: bool,
-    maximized: bool,
+    snap: Option<Snap>,
     pos: Pos2,
     size: Vec2,
-    /// Position and size to return to when un-maximising.
+    /// Position and size to return to when un-snapping.
     restore: (Pos2, Vec2),
-    text: String,
+    /// Pointer offset from the window's corner while its title bar is dragged.
+    grab: Option<Vec2>,
+    /// Where the window would snap if it were dropped now.
+    preview: Option<Snap>,
 }
 
-/// Maximises a window to fill `work`, or restores its previous rectangle.
+impl AppWindow {
+    fn maximized(&self) -> bool {
+        self.snap == Some(Snap::Maximized)
+    }
+
+    /// Keeps snapped windows fitted to the work area and floating ones reachable.
+    fn fit(&mut self, work: Vec2) {
+        if let Some(snap) = self.snap {
+            let r = snap.rect(work);
+            self.pos = r.min;
+            self.size = r.size();
+        } else {
+            let min_x = KEEP_VISIBLE - self.size.x;
+            self.pos.x = self.pos.x.min(work.x - KEEP_VISIBLE).max(min_x);
+            self.pos.y = self.pos.y.min(work.y - HEADER_H).max(0.0);
+        }
+    }
+
+    /// Starts moving the window; a snapped one pops back to its floating size
+    /// with the title bar still under the pointer.
+    fn begin_drag(&mut self, pointer: Pos2) {
+        let mut grab = pointer - self.pos;
+        if self.snap.take().is_some() {
+            grab.x *= self.restore.1.x / self.size.x;
+            self.size = self.restore.1;
+        } else {
+            self.restore = (self.pos, self.size);
+        }
+        self.grab = Some(grab);
+    }
+
+    fn drag_to(&mut self, pointer: Pos2, work: Vec2) {
+        if let Some(grab) = self.grab {
+            self.pos = pointer - grab;
+            self.fit(work);
+            self.preview = Snap::at(pointer, work);
+        }
+    }
+
+    fn end_drag(&mut self, work: Vec2) {
+        self.grab = None;
+        if let Some(snap) = self.preview.take() {
+            self.snap = Some(snap);
+            self.fit(work);
+        }
+    }
+}
+
+/// Maximises a window to fill `work`, or restores its floating rectangle.
 fn toggle_maximize(w: &mut AppWindow, work: Vec2) {
-    if w.maximized {
-        w.maximized = false;
+    if w.maximized() {
+        w.snap = None;
         w.pos = w.restore.0;
         w.size = w.restore.1;
     } else {
-        w.restore = (w.pos, w.size);
-        w.pos = Pos2::ZERO;
-        w.size = work;
-        w.maximized = true;
+        if w.snap.is_none() {
+            w.restore = (w.pos, w.size);
+        }
+        w.snap = Some(Snap::Maximized);
     }
+    w.fit(work);
 }
 
 struct Desktop {
@@ -578,7 +1007,14 @@ struct Desktop {
     dark_mode: bool,
     start_button_rect: Option<Rect>,
     start_menu_rect: Option<Rect>,
+    /// Focus the search box on the next frame.
+    focus_search: bool,
+    /// Window to move to the front on the next frame.
+    raise: Option<AppKind>,
+    /// Set once it is safe to exit without asking about unsaved work.
+    quitting: bool,
     calc: Calc,
+    notepad: Notepad,
     explorer: Explorer,
     tasks: TaskMgr,
 }
@@ -592,11 +1028,37 @@ impl Default for Desktop {
             dark_mode: true,
             start_button_rect: None,
             start_menu_rect: None,
+            focus_search: false,
+            raise: None,
+            quitting: false,
             calc: Calc::new(),
+            notepad: Notepad::new("Welcome to Notepad!\n"),
             explorer: Explorer::new(),
             tasks: TaskMgr::new(),
         }
     }
+}
+
+/// One app in the Start menu: icon above name. Returns true when clicked.
+fn start_tile(ui: &mut egui::Ui, kind: AppKind) -> bool {
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(116.0, 84.0), Sense::click());
+    if resp.hovered() {
+        let fill = ui.visuals().widgets.hovered.weak_bg_fill;
+        ui.painter().rect_filled(r, 8.0, fill);
+    }
+    let icon = Rect::from_center_size(
+        Pos2::new(r.center().x, r.top() + 32.0),
+        Vec2::splat(36.0),
+    );
+    draw_icon(ui.painter(), icon, kind);
+    ui.painter().text(
+        Pos2::new(r.center().x, r.bottom() - 16.0),
+        Align2::CENTER_CENTER,
+        kind.name(),
+        FontId::proportional(12.5),
+        ui.visuals().text_color(),
+    );
+    resp.clicked()
 }
 
 /// Linear blend between two colours, `t` in 0.0..=1.0.
@@ -612,27 +1074,62 @@ impl Desktop {
             self.explorer.refresh();
         }
         let n = self.windows.len() as f32;
-        let text = match kind {
-            AppKind::Notepad => "Welcome to Notepad!\n".to_owned(),
-            _ => String::new(),
-        };
         let pos = Pos2::new(120.0 + 32.0 * n, 70.0 + 32.0 * n);
         let size = kind.default_size();
         self.windows.push(AppWindow {
             kind,
             open: true,
             minimized: false,
-            maximized: false,
+            snap: None,
             pos,
             size,
             restore: (pos, size),
-            text,
+            grab: None,
+            preview: None,
         });
     }
 
     fn bring_to_front(&mut self, i: usize) {
         let w = self.windows.remove(i);
+        self.raise = Some(w.kind);
         self.windows.push(w);
+    }
+
+    /// The front-most window that is not minimised.
+    fn top_app(&self) -> Option<AppKind> {
+        self.windows
+            .iter()
+            .rev()
+            .find(|w| w.open && !w.minimized)
+            .map(|w| w.kind)
+    }
+
+    /// Opens a file from Explorer in Notepad, or reports why it can't.
+    fn open_file(&mut self, path: PathBuf) {
+        match read_text(&path) {
+            Ok(_) => {
+                self.show_app(AppKind::Notepad);
+                self.notepad.request(After::Open(path));
+            }
+            Err(e) => self.explorer.error = Some(format!("Can't open {}: {e}", path.display())),
+        }
+    }
+
+    /// Carries out a Notepad action that has been cleared to go ahead.
+    fn finish_notepad(&mut self, ctx: &egui::Context) {
+        match self.notepad.ready.take() {
+            None => {}
+            Some(After::New) => self.notepad = Notepad::new(""),
+            Some(After::Open(path)) => self.notepad.load(path),
+            Some(After::Close) => {
+                self.notepad = Notepad::new("");
+                self.windows.retain(|w| w.kind != AppKind::Notepad);
+            }
+            Some(After::Quit) => {
+                self.quitting = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
     }
 
     /// Opens the app if it is not running; otherwise restores and focuses it.
@@ -654,7 +1151,7 @@ impl Desktop {
                 if self.windows[i].minimized {
                     self.windows[i].minimized = false;
                     self.bring_to_front(i);
-                } else if i + 1 == self.windows.len() {
+                } else if self.top_app() == Some(kind) {
                     self.windows[i].minimized = true;
                 } else {
                     self.bring_to_front(i);
@@ -666,6 +1163,13 @@ impl Desktop {
 
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.show(ctx);
+    }
+}
+
+impl Desktop {
+    /// Draws one frame. Separate from `update` so tests can run it headlessly.
+    fn show(&mut self, ctx: &egui::Context) {
         // Theme (applied every frame so the Settings toggle takes effect immediately).
         let mut visuals = if self.dark_mode {
             Visuals::dark()
@@ -692,6 +1196,31 @@ impl eframe::App for Desktop {
         let screen = ctx.screen_rect();
         // Area above the taskbar, used when maximising windows.
         let work = Vec2::new(screen.width(), screen.height() - TASKBAR_H);
+
+        // Closing the program must not silently discard unsaved text.
+        let closing = ctx.input(|i| i.viewport().close_requested());
+        if closing && !self.quitting && self.notepad.dirty() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.show_app(AppKind::Notepad);
+            self.notepad.request(After::Quit);
+        }
+
+        // Keyboard input for the front window.
+        if !self.start_open {
+            match self.top_app() {
+                Some(AppKind::Calculator) if !ctx.wants_keyboard_input() => {
+                    for key in ctx.input(|i| calc_keys(&i.events)) {
+                        self.calc.press(&key);
+                    }
+                }
+                Some(AppKind::Notepad)
+                    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S)) =>
+                {
+                    self.notepad.save();
+                }
+                _ => {}
+            }
+        }
 
         let mut toggle_start = false;
         let mut taskbar_app: Option<AppKind> = None;
@@ -791,6 +1320,8 @@ impl eframe::App for Desktop {
         self.start_button_rect = start_button_rect;
         if toggle_start {
             self.start_open = !self.start_open;
+            self.search.clear();
+            self.focus_search = self.start_open;
         }
         if let Some(kind) = taskbar_app {
             self.toggle_app(kind);
@@ -856,12 +1387,22 @@ impl eframe::App for Desktop {
         }
 
         // ---- App windows -----------------------------------------------------
+        if let Some(kind) = self.raise.take() {
+            let id = Id::new(("app_window", kind.name()));
+            ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, id));
+        }
+        let mut open_file: Option<PathBuf> = None;
         let mut focus: Option<usize> = None;
         for (i, w) in self.windows.iter_mut().enumerate() {
             if w.minimized {
                 continue;
             }
+            w.fit(work);
             let kind = w.kind;
+            let title = match kind {
+                AppKind::Notepad => self.notepad.title(),
+                _ => kind.name().to_owned(),
+            };
             let id = Id::new(("app_window", kind.name()));
             let mut minimize = false;
             let mut close = false;
@@ -870,7 +1411,20 @@ impl eframe::App for Desktop {
             let resp = egui::Area::new(id)
                 .order(egui::Order::Middle)
                 .fixed_pos(w.pos)
+                // `fit` decides how far a window may leave the screen.
+                .constrain(false)
                 .show(ctx, |ui| {
+                    // Snap preview: behind this window, in front of the others.
+                    if let Some(snap) = w.preview {
+                        let r = snap.rect(work).shrink(6.0);
+                        let p = ui.painter().with_clip_rect(screen);
+                        p.rect(
+                            r,
+                            10.0,
+                            ACCENT.gamma_multiply(0.3),
+                            Stroke::new(1.5_f32, ACCENT),
+                        );
+                    }
                     Frame::window(ui.style())
                         .inner_margin(Margin::same(0.0))
                         .show(ui, |ui| {
@@ -892,10 +1446,13 @@ impl eframe::App for Desktop {
                                 ),
                                 kind,
                             );
-                            ui.painter().text(
+                            let mut title_clip = header.intersect(ui.clip_rect());
+                            title_clip.max.x =
+                                title_clip.max.x.min(header.right() - 3.0 * CAPTION_W - 6.0);
+                            ui.painter().with_clip_rect(title_clip).text(
                                 Pos2::new(header.left() + 38.0, header.center().y),
                                 Align2::LEFT_CENTER,
-                                kind.name(),
+                                title,
                                 FontId::proportional(13.0),
                                 fg,
                             );
@@ -907,10 +1464,19 @@ impl eframe::App for Desktop {
                             if header_resp.double_clicked() {
                                 toggle_max = true;
                             }
-                            if !w.maximized && header_resp.dragged() {
-                                w.pos += header_resp.drag_delta();
-                                w.pos.x = w.pos.x.max(0.0);
-                                w.pos.y = w.pos.y.max(0.0);
+                            if header_resp.drag_started() {
+                                // Where the button went down, not where the drag was noticed.
+                                if let Some(p) = ctx.input(|i| i.pointer.press_origin()) {
+                                    w.begin_drag(p);
+                                }
+                            }
+                            if header_resp.dragged() {
+                                if let Some(p) = pointer {
+                                    w.drag_to(p, work);
+                                }
+                            }
+                            if header_resp.drag_stopped() {
+                                w.end_drag(work);
                             }
 
                             // Caption buttons on the right of the title bar.
@@ -925,7 +1491,7 @@ impl eframe::App for Desktop {
                                 min_rect,
                                 Id::new(("cap_min", kind.name())),
                                 Caption::Minimize,
-                                w.maximized,
+                                w.maximized(),
                             ) {
                                 minimize = true;
                             }
@@ -934,7 +1500,7 @@ impl eframe::App for Desktop {
                                 max_rect,
                                 Id::new(("cap_max", kind.name())),
                                 Caption::Maximize,
-                                w.maximized,
+                                w.maximized(),
                             ) {
                                 toggle_max = true;
                             }
@@ -943,45 +1509,43 @@ impl eframe::App for Desktop {
                                 close_rect,
                                 Id::new(("cap_close", kind.name())),
                                 Caption::Close,
-                                w.maximized,
+                                w.maximized(),
                             ) {
                                 close = true;
                             }
 
-                            // Content area below the title bar.
-                            // The cursor sits just below the title bar at this point.
-                            ui.allocate_ui(Vec2::new(w.size.x, w.size.y - HEADER_H), |ui| {
-                                Frame::none()
-                                    .inner_margin(Margin::same(10.0))
-                                    .show(ui, |ui| match kind {
-                                        AppKind::Notepad => {
-                                            ui.add(
-                                                TextEdit::multiline(&mut w.text)
-                                                    .desired_width(f32::INFINITY)
-                                                    .desired_rows(16),
-                                            );
-                                        }
-                                        AppKind::Calculator => calculator_ui(ui, &mut self.calc),
-                                        AppKind::Explorer => {
-                                            explorer_ui(ui, &mut self.explorer)
-                                        }
-                                        AppKind::Tasks => tasks_ui(ui, &self.tasks),
-                                        AppKind::Settings => {
-                                            ui.heading("Settings");
-                                            ui.checkbox(&mut self.dark_mode, "Dark mode");
-                                            ui.label("Accent colour: #0078D4");
-                                        }
-                                        AppKind::About => {
-                                            ui.heading("Win11-RS");
-                                            ui.label(
-                                                "A Windows 11-style desktop shell written in Rust with egui.",
-                                            );
-                                        }
-                                    });
-                            });
+                            // Content area below the title bar. A clipped child of a
+                            // fixed size, so contents can never stretch the window.
+                            let body = Rect::from_min_max(
+                                header.left_bottom(),
+                                header.min + w.size,
+                            );
+                            let content = body.shrink(10.0);
+                            let mut child = ui.new_child(UiBuilder::new().max_rect(content));
+                            child.set_clip_rect(body.intersect(ui.clip_rect()));
+                            {
+                                let ui = &mut child;
+                                match kind {
+                                    AppKind::Notepad => notepad_ui(ui, &mut self.notepad),
+                                    AppKind::Calculator => calculator_ui(ui, &mut self.calc),
+                                    AppKind::Explorer => {
+                                        open_file = explorer_ui(ui, &mut self.explorer);
+                                    }
+                                    AppKind::Tasks => tasks_ui(ui, &self.tasks),
+                                    AppKind::Settings => {
+                                        ui.heading("Settings");
+                                        ui.checkbox(&mut self.dark_mode, "Dark mode");
+                                        ui.label("Accent colour: #0078D4");
+                                    }
+                                    AppKind::About => {
+                                        ui.heading("Oxide Desktop");
+                                        ui.label("A desktop environment simulation written in Rust with egui.");
+                                    }
+                                }
+                            }
 
                             // Resize grip in the bottom-right corner.
-                            if !w.maximized {
+                            if w.snap.is_none() {
                                 let grip = Rect::from_min_size(
                                     origin + w.size - Vec2::splat(14.0),
                                     Vec2::splat(14.0),
@@ -1014,7 +1578,12 @@ impl eframe::App for Desktop {
                 w.minimized = true;
             }
             if close {
-                w.open = false;
+                if kind == AppKind::Notepad {
+                    // May ask about unsaved changes first.
+                    self.notepad.request(After::Close);
+                } else {
+                    w.open = false;
+                }
             }
             if toggle_max {
                 toggle_maximize(w, work);
@@ -1031,6 +1600,10 @@ impl eframe::App for Desktop {
                 self.bring_to_front(i);
             }
         }
+        if let Some(path) = open_file {
+            self.open_file(path);
+        }
+        self.finish_notepad(ctx);
         // Remove windows closed with their X button.
         self.windows.retain(|w| w.open);
 
@@ -1047,25 +1620,33 @@ impl eframe::App for Desktop {
                         .inner_margin(Margin::same(16.0))
                         .show(ui, |ui| {
                             ui.set_width(380.0);
-                            ui.add(
+                            let field = ui.add(
                                 TextEdit::singleline(&mut self.search)
                                     .hint_text("Type here to search")
                                     .desired_width(f32::INFINITY),
                             );
+                            if std::mem::take(&mut self.focus_search) {
+                                field.request_focus();
+                            }
                             ui.add_space(10.0);
                             ui.label(RichText::new("Pinned").strong());
 
-                            let query = self.search.to_lowercase();
+                            let query = self.search.trim().to_lowercase();
+                            let matches: Vec<AppKind> = AppKind::ALL
+                                .into_iter()
+                                .filter(|k| k.name().to_lowercase().contains(&query))
+                                .collect();
+                            // Enter launches the first result.
+                            if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                launch = matches.first().copied();
+                            }
+                            if matches.is_empty() {
+                                ui.weak("No apps found");
+                            }
                             ui.horizontal_wrapped(|ui| {
-                                for kind in AppKind::ALL
-                                    .iter()
-                                    .filter(|k| k.name().to_lowercase().contains(query.as_str()))
-                                {
-                                    if ui
-                                        .add_sized([110.0, 56.0], egui::Button::new(kind.name()))
-                                        .clicked()
-                                    {
-                                        launch = Some(*kind);
+                                for kind in matches {
+                                    if start_tile(ui, kind) {
+                                        launch = Some(kind);
                                     }
                                 }
                             });
@@ -1117,11 +1698,11 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 800.0])
-            .with_title("Win11-RS"),
+            .with_title("Oxide Desktop"),
         ..Default::default()
     };
     eframe::run_native(
-        "Win11-RS",
+        "Oxide Desktop",
         options,
         Box::new(|_cc| Ok(Box::new(Desktop::default()))),
     )
@@ -1183,12 +1764,12 @@ mod tests {
         let (pos, size) = (d.windows[0].pos, d.windows[0].size);
 
         toggle_maximize(&mut d.windows[0], work);
-        assert!(d.windows[0].maximized);
+        assert!(d.windows[0].maximized());
         assert_eq!(d.windows[0].pos, Pos2::ZERO);
         assert_eq!(d.windows[0].size, work);
 
         toggle_maximize(&mut d.windows[0], work);
-        assert!(!d.windows[0].maximized);
+        assert!(!d.windows[0].maximized());
         assert_eq!(d.windows[0].pos, pos);
         assert_eq!(d.windows[0].size, size);
     }
@@ -1223,5 +1804,265 @@ mod tests {
     #[test]
     fn calc_leading_zero_is_replaced() {
         assert_eq!(run(&["0", "0", "7"]), "7");
+    }
+
+    #[test]
+    fn calc_backspace_edits_input_but_not_results() {
+        assert_eq!(run(&["1", "2", "<"]), "1");
+        assert_eq!(run(&["1", "<"]), "0");
+        assert_eq!(run(&["4", "2", "+", "1", "=", "<"]), "43");
+    }
+
+    #[test]
+    fn snap_zones_cover_edges_and_corners() {
+        let work = Vec2::new(1000.0, 700.0);
+        let at = |x, y| Snap::at(Pos2::new(x, y), work);
+        assert_eq!(at(500.0, 2.0), Some(Snap::Maximized));
+        assert_eq!(at(2.0, 350.0), Some(Snap::Left));
+        assert_eq!(at(998.0, 350.0), Some(Snap::Right));
+        assert_eq!(at(2.0, 5.0), Some(Snap::TopLeft));
+        assert_eq!(at(998.0, 695.0), Some(Snap::BottomRight));
+        assert_eq!(at(500.0, 350.0), None);
+        assert_eq!(at(500.0, 699.0), None);
+    }
+
+    #[test]
+    fn notepad_never_overwrites_without_a_second_confirmation() {
+        let dir = TempDir::new("overwrite");
+        let path = dir.0.join("a.txt");
+        fs::write(&path, "original").unwrap();
+        let mut np = Notepad::new("");
+        np.text = "new".to_owned();
+        np.ask_path(true);
+        np.prompt.as_mut().unwrap().input = path.display().to_string();
+        np.submit_path();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "original");
+        np.submit_path();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+        assert!(!np.dirty());
+    }
+
+    #[test]
+    fn failed_open_or_save_keeps_the_document() {
+        let dir = TempDir::new("failed");
+        let mut np = Notepad::new("");
+        np.text = "precious".to_owned();
+        np.load(dir.0.join("missing.txt"));
+        assert_eq!(np.text, "precious");
+        np.confirm = Some(After::Close);
+        np.write_to(dir.0.join("no/such/folder.txt"));
+        assert!(np.dirty());
+        assert_eq!(np.ready, None);
+    }
+
+    #[test]
+    fn binary_files_are_refused() {
+        let dir = TempDir::new("binary");
+        let path = dir.0.join("x.bin");
+        fs::write(&path, [1, 0, 2]).unwrap();
+        assert!(read_text(&path).is_err());
+        assert!(read_text(&dir.0).is_err());
+    }
+
+    // ---- Whole-desktop tests, driven by simulated input ----------------------
+
+    /// A folder that is removed when the test ends.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("oxide-{}-{name}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const WORK: Vec2 = Vec2 {
+        x: 1280.0,
+        y: 800.0 - TASKBAR_H,
+    };
+
+    struct Harness {
+        ctx: egui::Context,
+        d: Desktop,
+        time: f64,
+    }
+
+    impl Harness {
+        fn new(apps: &[AppKind]) -> Self {
+            let mut d = Desktop::default();
+            for kind in apps {
+                d.open_app(*kind);
+            }
+            let mut h = Self {
+                ctx: egui::Context::default(),
+                d,
+                time: 0.0,
+            };
+            h.frame(vec![]);
+            h.frame(vec![]);
+            h
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+            // Slow enough that separate clicks are not taken for double-clicks.
+            self.time += 0.2;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let Self { ctx, d, .. } = self;
+            ctx.run(input, |ctx| d.show(ctx))
+        }
+
+        fn button(&mut self, pos: Pos2, pressed: bool) {
+            self.frame(vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            }]);
+        }
+
+        fn click(&mut self, pos: Pos2) {
+            self.frame(vec![egui::Event::PointerMoved(pos)]);
+            self.button(pos, true);
+            self.button(pos, false);
+            self.frame(vec![]);
+        }
+
+        fn drag(&mut self, from: Pos2, to: Pos2) {
+            self.frame(vec![egui::Event::PointerMoved(from)]);
+            self.button(from, true);
+            self.frame(vec![egui::Event::PointerMoved(from + (to - from) * 0.5)]);
+            self.frame(vec![egui::Event::PointerMoved(to)]);
+            self.button(to, false);
+            self.frame(vec![]);
+        }
+
+        fn window(&self, kind: AppKind) -> &AppWindow {
+            self.d.windows.iter().find(|w| w.kind == kind).unwrap()
+        }
+
+        fn title_bar(&self, kind: AppKind) -> Pos2 {
+            self.window(kind).pos + Vec2::new(100.0, 16.0)
+        }
+
+        fn close_button(&self, kind: AppKind) -> Pos2 {
+            let w = self.window(kind);
+            w.pos + Vec2::new(w.size.x - 20.0, 16.0)
+        }
+    }
+
+    #[test]
+    fn dragging_to_the_left_edge_snaps_and_dragging_away_restores() {
+        let mut h = Harness::new(&[AppKind::About]);
+        let size = h.window(AppKind::About).size;
+        h.drag(h.title_bar(AppKind::About), Pos2::new(1.0, 400.0));
+        let w = h.window(AppKind::About);
+        assert_eq!(w.snap, Some(Snap::Left));
+        assert_eq!(w.size, Vec2::new(WORK.x / 2.0, WORK.y));
+
+        h.drag(h.title_bar(AppKind::About), Pos2::new(600.0, 300.0));
+        let w = h.window(AppKind::About);
+        assert_eq!(w.snap, None);
+        assert_eq!(w.size, size);
+        assert!(Rect::from_min_size(w.pos, w.size).contains(Pos2::new(600.0, 300.0)));
+    }
+
+    #[test]
+    fn dragged_window_follows_the_pointer_and_stays_reachable() {
+        let mut h = Harness::new(&[AppKind::About]);
+        let start = h.window(AppKind::About).pos;
+        let bar = h.title_bar(AppKind::About);
+        h.drag(bar, bar + Vec2::new(200.0, 150.0));
+        assert_eq!(h.window(AppKind::About).pos, start + Vec2::new(200.0, 150.0));
+
+        h.drag(h.title_bar(AppKind::About), Pos2::new(700.0, 799.0));
+        assert!(h.window(AppKind::About).pos.y <= WORK.y - HEADER_H);
+    }
+
+    #[test]
+    fn typing_goes_to_the_calculator_only_when_it_is_in_front() {
+        let text = |s: &str| vec![egui::Event::Text(s.to_owned())];
+        let mut h = Harness::new(&[AppKind::About, AppKind::Calculator]);
+        h.frame(text("12+3="));
+        assert_eq!(h.d.calc.display, "15");
+        h.d.show_app(AppKind::About);
+        h.frame(text("9"));
+        assert_eq!(h.d.calc.display, "15");
+    }
+
+    #[test]
+    fn closing_notepad_asks_only_when_there_are_unsaved_changes() {
+        let mut h = Harness::new(&[AppKind::Notepad]);
+        h.d.notepad.text.push_str("unsaved");
+        h.click(h.close_button(AppKind::Notepad));
+        assert_eq!(h.d.notepad.confirm, Some(After::Close));
+        assert_eq!(h.d.windows.len(), 1);
+
+        h.d.notepad.confirm = None;
+        h.d.notepad.saved = h.d.notepad.text.clone();
+        h.click(h.close_button(AppKind::Notepad));
+        assert!(h.d.windows.is_empty());
+    }
+
+    #[test]
+    fn quitting_with_unsaved_changes_is_cancelled() {
+        let mut h = Harness::new(&[AppKind::Notepad]);
+        h.d.notepad.text.push_str("unsaved");
+        let mut input = egui::RawInput::default();
+        input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .events
+            .push(egui::ViewportEvent::Close);
+        let Harness { ctx, d, .. } = &mut h;
+        let out = ctx.run(input, |ctx| d.show(ctx));
+        let commands = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(commands.contains(&egui::ViewportCommand::CancelClose));
+        assert_eq!(h.d.notepad.confirm, Some(After::Quit));
+    }
+
+    #[test]
+    fn explorer_opens_text_files_in_notepad() {
+        let dir = TempDir::new("explorer");
+        let path = dir.0.join("hello.txt");
+        fs::write(&path, "hi there").unwrap();
+        let mut h = Harness::new(&[AppKind::Explorer]);
+        h.d.open_file(path.clone());
+        h.frame(vec![]);
+        assert_eq!(h.d.notepad.text, "hi there");
+        assert_eq!(h.d.notepad.path, Some(path));
+        assert_eq!(h.d.top_app(), Some(AppKind::Notepad));
+    }
+
+    #[test]
+    fn start_menu_search_launches_first_match_on_enter() {
+        let mut h = Harness::new(&[]);
+        let start = h.d.start_button_rect.unwrap().center();
+        h.click(start);
+        assert!(h.d.start_open);
+        h.frame(vec![egui::Event::Text("calc".to_owned())]);
+        assert_eq!(h.d.search, "calc");
+        h.frame(vec![egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        }]);
+        h.frame(vec![]);
+        assert_eq!(h.d.top_app(), Some(AppKind::Calculator));
+        assert!(!h.d.start_open);
     }
 }
