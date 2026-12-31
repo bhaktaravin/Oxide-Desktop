@@ -7,4 +7,19 @@ license = "MIT"
 [dependencies]
 eframe = { version = "0.29", features = ["persistence"] }
 chrono = "0.4"
+# `std::time::Instant` panics in browsers; this is the same type on the desktop.
+web-time = "1.1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 sysinfo = "0.30"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen-futures = "0.4"
+
+# Smaller download for the browser demo.
+[profile.web]
+inherits = "release"
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = "debuginfo"

@@ -6,6 +6,8 @@ It is not a real shell or compositor: it doesn't manage your system's windows or
 
 ![Oxide Desktop demo: launching Notepad from search, snapping windows side by side, and changing the wallpaper and accent colour](docs/demo.gif)
 
+**[Try it in your browser](https://bhaktaravin.github.io/Oxide-Desktop/)**. The demo uses files kept in memory and simulated system stats, because browsers can't access the real ones.
+
 ## Features
 
 **Desktop**
@@ -27,7 +29,7 @@ It is not a real shell or compositor: it doesn't manage your system's windows or
 | Settings | Changes the theme, accent colour and wallpaper |
 | About | Describes the project |
 
-Notepad reads and writes real files on your computer. It opens UTF-8 text files up to 2 MB.
+In the desktop version, Notepad reads and writes real files on your computer. It opens UTF-8 text files up to 2 MB.
 
 ## Run it
 
@@ -37,6 +39,13 @@ You need a recent stable [Rust toolchain](https://rustup.rs).
 git clone https://github.com/bhaktaravin/Oxide-Desktop.git
 cd Oxide-Desktop
 cargo run --release
+```
+
+To run the browser version locally, install [trunk](https://trunkrs.dev), then:
+
+```sh
+rustup target add wasm32-unknown-unknown
+trunk serve
 ```
 
 ## Controls
@@ -55,7 +64,7 @@ cargo run --release
 
 egui redraws the whole interface every frame, and Oxide Desktop builds its own window manager on top. It tracks each window's position, stacking order and snap state, and draws the title bars, icons, graphs and wallpapers itself. There are no image assets.
 
-The code is in [`src/main.rs`](src/main.rs). It uses [`eframe`](https://crates.io/crates/eframe) for the native window, [`sysinfo`](https://crates.io/crates/sysinfo) for system stats and [`chrono`](https://crates.io/crates/chrono) for the clock.
+Most of the code is in [`src/main.rs`](src/main.rs). [`src/platform`](src/platform) holds the parts that differ between the desktop and browser versions: files and system stats. It uses [`eframe`](https://crates.io/crates/eframe) for the window, [`sysinfo`](https://crates.io/crates/sysinfo) for system stats and [`chrono`](https://crates.io/crates/chrono) for the clock.
 
 ## Tests
 
@@ -68,7 +77,6 @@ Besides unit tests, the suite runs the whole desktop without a display and sends
 ## Roadmap
 
 - [ ] Window animations
-- [ ] Browser demo using WebAssembly
 
 ## License
 

@@ -17,10 +17,12 @@ use eframe::egui::{
     Sense, Stroke, TextEdit, UiBuilder, Vec2, Visuals,
 };
 use std::collections::VecDeque;
-use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
-use sysinfo::System;
+use std::time::Duration;
+use web_time::Instant;
+
+mod platform;
+use platform::home_dir;
 
 /// Blue used in the app icons, whatever accent colour is chosen.
 const ICON_BLUE: Color32 = Color32::from_rgb(0, 120, 212);
@@ -748,7 +750,7 @@ impl Notepad {
     }
 
     fn write_to(&mut self, path: PathBuf) {
-        match fs::write(&path, &self.text) {
+        match platform::write_file(&path, &self.text) {
             Ok(()) => {
                 self.status = format!("Saved {}", path.display());
                 self.saved = self.text.clone();
@@ -801,8 +803,8 @@ impl Notepad {
             return;
         }
         let is_current = self.path.as_ref() == Some(&path);
-        if path.exists() && !is_current && prompt.overwrite.as_ref() != Some(&path) {
-            self.status = if path.is_dir() {
+        if platform::exists(&path) && !is_current && prompt.overwrite.as_ref() != Some(&path) {
+            self.status = if platform::is_dir(&path) {
                 format!("{} is a folder", path.display())
             } else {
                 let warning = format!("{} already exists", path.display());
@@ -817,14 +819,7 @@ impl Notepad {
 
 /// Reads a text file, refusing anything Notepad could not show or save safely.
 fn read_text(path: &Path) -> Result<String, String> {
-    let meta = fs::metadata(path).map_err(|e| e.to_string())?;
-    if !meta.is_file() {
-        return Err("not a regular file".to_owned());
-    }
-    if meta.len() > MAX_TEXT_BYTES {
-        return Err("file is larger than 2 MB".to_owned());
-    }
-    let bytes = fs::read(path).map_err(|e| e.to_string())?;
+    let bytes = platform::read_file(path, MAX_TEXT_BYTES)?;
     if bytes.contains(&0) {
         return Err("not a text file".to_owned());
     }
@@ -950,21 +945,16 @@ impl Explorer {
 
     fn refresh(&mut self) {
         self.entries.clear();
-        match fs::read_dir(&self.path) {
-            Ok(rd) => {
-                for entry in rd.flatten() {
-                    let name = entry.file_name().to_string_lossy().into_owned();
-                    // Follows symlinks, so linked folders can be entered too.
-                    let is_dir = entry.path().is_dir();
-                    self.entries.push((name, is_dir));
-                }
-                self.entries.sort_by(|a, b| {
+        match platform::list_dir(&self.path) {
+            Ok(mut entries) => {
+                entries.sort_by(|a, b| {
                     b.1.cmp(&a.1)
                         .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
                 });
+                self.entries = entries;
                 self.error = None;
             }
-            Err(e) => self.error = Some(e.to_string()),
+            Err(e) => self.error = Some(e),
         }
     }
 
@@ -978,13 +968,6 @@ impl Explorer {
             self.refresh();
         }
     }
-}
-
-fn home_dir() -> PathBuf {
-    std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/"))
 }
 
 /// Broad file type, used to choose an icon.
@@ -1148,7 +1131,7 @@ fn explorer_ui(ui: &mut egui::Ui, ex: &mut Explorer) -> Option<PathBuf> {
 // ---------------------------------------------------------------------------
 
 struct TaskMgr {
-    sys: System,
+    stats: platform::Stats,
     last: Instant,
     /// Recent readings from 0.0 to 1.0, oldest first, one per second.
     cpu: VecDeque<f32>,
@@ -1158,7 +1141,7 @@ struct TaskMgr {
 impl TaskMgr {
     fn new() -> Self {
         Self {
-            sys: System::new_all(),
+            stats: platform::Stats::new(),
             last: Instant::now(),
             cpu: VecDeque::new(),
             mem: VecDeque::new(),
@@ -1172,28 +1155,13 @@ impl TaskMgr {
     }
 
     fn refresh(&mut self) {
-        self.sys.refresh_cpu();
-        self.sys.refresh_memory();
-        self.sys.refresh_processes();
+        self.stats.refresh();
         self.last = Instant::now();
 
-        let cpu = self.sys.global_cpu_info().cpu_usage() / 100.0;
-        let total = self.sys.total_memory().max(1) as f32;
-        push_sample(&mut self.cpu, cpu);
-        push_sample(&mut self.mem, self.sys.used_memory() as f32 / total);
+        let total = self.stats.total_memory().max(1) as f32;
+        push_sample(&mut self.cpu, self.stats.cpu());
+        push_sample(&mut self.mem, self.stats.used_memory() as f32 / total);
     }
-}
-
-/// All processes, biggest first. Linux also reports every thread as an entry
-/// with its parent's memory use, so those are left out.
-fn processes_by_memory(sys: &System) -> Vec<&sysinfo::Process> {
-    let mut procs: Vec<_> = sys
-        .processes()
-        .values()
-        .filter(|p| p.thread_kind().is_none())
-        .collect();
-    procs.sort_by_key(|p| std::cmp::Reverse(p.memory()));
-    procs
 }
 
 fn push_sample(history: &mut VecDeque<f32>, value: f32) {
@@ -1241,20 +1209,24 @@ fn history_graph(ui: &mut egui::Ui, title: &str, value: &str, data: &VecDeque<f3
 }
 
 fn tasks_ui(ui: &mut egui::Ui, tm: &TaskMgr) {
-    let sys = &tm.sys;
+    let stats = &tm.stats;
     let gb = |bytes: u64| bytes as f64 / 1_073_741_824.0;
     let cpu = match tm.cpu.back() {
         Some(v) => format!("{:.0}%", v * 100.0),
         None => "...".to_owned(),
     };
-    let mem = format!("{:.1} / {:.1} GB", gb(sys.used_memory()), gb(sys.total_memory()));
+    let mem = format!("{:.1} / {:.1} GB", gb(stats.used_memory()), gb(stats.total_memory()));
     ui.columns(2, |cols| {
         history_graph(&mut cols[0], "CPU", &cpu, &tm.cpu);
         history_graph(&mut cols[1], "Memory", &mem, &tm.mem);
     });
 
     ui.add_space(6.0);
-    let procs = processes_by_memory(sys);
+    if platform::DEMO {
+        ui.weak("Simulated: browsers can't read real system stats.");
+    }
+    let mut procs = stats.processes();
+    procs.sort_by_key(|(_, memory)| std::cmp::Reverse(*memory));
     ui.label(format!("Processes: {}", procs.len()));
 
     ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -1268,9 +1240,9 @@ fn tasks_ui(ui: &mut egui::Ui, tm: &TaskMgr) {
                 ui.label(RichText::new("Name").strong());
                 ui.label(RichText::new("Memory").strong());
                 ui.end_row();
-                for p in procs.iter().take(15) {
-                    ui.label(p.name());
-                    ui.label(format!("{:.1} MB", p.memory() as f64 / 1_048_576.0));
+                for (name, memory) in procs.iter().take(15) {
+                    ui.label(name);
+                    ui.label(format!("{:.1} MB", *memory as f64 / 1_048_576.0));
                     ui.end_row();
                 }
             });
@@ -2128,7 +2100,8 @@ impl Desktop {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if ui.button("Shut down").clicked() {
+                                        // A web page can't close itself.
+                                        if !platform::DEMO && ui.button("Shut down").clicked() {
                                             shut_down = true;
                                         }
                                     },
@@ -2165,6 +2138,15 @@ impl Desktop {
     }
 }
 
+fn create_app(cc: &eframe::CreationContext<'_>) -> Box<dyn eframe::App> {
+    let mut desktop = Desktop::default();
+    if let Some(storage) = cc.storage {
+        desktop.prefs = Prefs::load(storage);
+    }
+    Box::new(desktop)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -2175,19 +2157,45 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Oxide Desktop",
         options,
-        Box::new(|cc| {
-            let mut desktop = Desktop::default();
-            if let Some(storage) = cc.storage {
-                desktop.prefs = Prefs::load(storage);
-            }
-            Ok(Box::new(desktop))
-        }),
+        Box::new(|cc| Ok(create_app(cc))),
     )
+}
+
+#[cfg(target_arch = "wasm32")]
+fn main() {
+    use eframe::wasm_bindgen::JsCast as _;
+
+    wasm_bindgen_futures::spawn_local(async {
+        let document = eframe::web_sys::window()
+            .and_then(|w| w.document())
+            .expect("the page has a document");
+        let canvas = document
+            .get_element_by_id("oxide_canvas")
+            .and_then(|c| c.dyn_into::<eframe::web_sys::HtmlCanvasElement>().ok())
+            .expect("index.html has the canvas");
+        let result = eframe::WebRunner::new()
+            .start(
+                canvas,
+                eframe::WebOptions::default(),
+                Box::new(|cc| Ok(create_app(cc))),
+            )
+            .await;
+        // Clear the loading message, or explain what went wrong.
+        if let Some(status) = document.get_element_by_id("status") {
+            match result {
+                Ok(()) => status.remove(),
+                Err(_) => status.set_text_content(Some(
+                    "Oxide Desktop could not start. It needs a browser with WebGL.",
+                )),
+            }
+        }
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn run(keys: &[&str]) -> String {
         let mut c = Calc::new();
@@ -2389,11 +2397,9 @@ mod tests {
             .name("oxide-thread".to_owned())
             .spawn(move || wait.recv())
             .unwrap();
-        let sys = System::new_all();
-        let procs = processes_by_memory(&sys);
-        let me = sysinfo::Pid::from_u32(std::process::id());
-        assert!(procs.iter().any(|p| p.pid() == me));
-        assert!(procs.iter().all(|p| p.name() != "oxide-thread"));
+        let procs = platform::Stats::new().processes();
+        assert!(procs.iter().any(|(name, _)| name.starts_with("oxide")));
+        assert!(procs.iter().all(|(name, _)| name != "oxide-thread"));
         drop(stop);
         let _ = thread.join().unwrap();
     }
